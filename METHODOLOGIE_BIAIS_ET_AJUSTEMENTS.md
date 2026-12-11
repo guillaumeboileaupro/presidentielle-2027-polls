@@ -551,9 +551,19 @@ L’ordre polynomial choisi dans la vue règle la courbe lissée, **pas** la pro
 
 Régression linéaire pondérée (poids de récence `1 / (1 + âge/45 j)` × √nombre de sondages du jour) :
 
-- niveau de départ = valeur de la droite à la dernière date ;
-- la pente n’est retenue que si `|pente| ≥ 2 × erreur-type` et au moins `4` dates ; sinon la prolongation est **plate** ;
+- niveau de départ = fin de la courbe pleine affichée (`anchor_value`), ramenée dans l’intervalle des sondages récents pour neutraliser un effet de bord du polynôme ; à défaut, valeur de la droite à la dernière date ;
+- la pente n’est retenue que si `|pente| ≥ 2 × erreur-type` et au moins `4` dates (une droite parfaite, d’erreur-type nulle, est retenue) ; sinon la prolongation est **plate** ;
 - une pente retenue est amortie (`1 − 0,65 × horizon relatif`) et la variation totale bornée entre `2,5` et `8` points selon la dispersion récente.
+
+« Plate » signifie « pas de tendance démontrée », pas « pas de tendance ». Mesure par simulation (30 sondages sur 120 jours, 6 instituts avec effets maison d’écart-type 2 points, bruit d’échantillonnage 1,5 point, 400 tirages) :
+
+| Tendance vraie | Pente retenue | Mouvement projeté (médiane) |
+|---|---|---|
+| nulle | 7 % des cas (p95 du mouvement : 2,4 pts) | 0 |
+| +0,5 pt / 30 j | 24 % | 0 |
+| +1 pt / 30 j | 72 % | +3,2 pts |
+
+Une dynamique lente mais réelle reste donc souvent affichée à plat.
 
 Les deux candidats d’un duel reçoivent des droites dont la somme reste à 100 % si leurs sondages somment à 100.
 

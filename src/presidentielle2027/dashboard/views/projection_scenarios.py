@@ -160,6 +160,7 @@ def render_projection_scenarios_page(frame: pd.DataFrame) -> None:
                 "recent_days": 30,
                 "degree": polynomial_order,
                 "method": "bins" if trend_method == "Classes temporelles" else "polynomial",
+                "anchor_value": None if smoothed is None or smoothed.empty else float(smoothed["score_smooth"].iloc[-1]),
             }
             if supports_clip_upper:
                 extension_kwargs["clip_upper"] = None

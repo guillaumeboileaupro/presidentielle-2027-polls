@@ -474,6 +474,41 @@ def test_exploratory_extension_uses_the_median_of_same_day_polls() -> None:
     assert extension.y.iloc[0] == pytest.approx(33.0)
 
 
+def test_exploratory_extension_keeps_an_exact_straight_line_trend() -> None:
+    """A zero slope standard error (perfect line) is a trend, not noise."""
+    frame = pd.DataFrame(
+        {
+            "publication_date": pd.date_range("2026-10-01", periods=4, freq="2D"),
+            "estimate_percent": [10.0, 8.0, 6.0, 4.0],
+        }
+    )
+
+    extension = exploratory_extension(
+        frame,
+        election_date=pd.Timestamp("2027-04-11"),
+        value_column="estimate_percent",
+        recent_days=30,
+        method="polynomial",
+    )
+
+    assert extension is not None
+    assert extension.y.iloc[0] == pytest.approx(4.0)
+    assert extension.y.iloc[-1] < extension.y.iloc[0] - 2.0
+
+
+def test_exploratory_extension_starts_at_the_solid_curve_within_the_recent_range() -> None:
+    frame = _duel_polls([68.5, 63.0, 65.0, 69.0, 68.0, 69.0, 64.0, 67.0, 68.0, 64.0, 69.0, 67.0, 66.0, 68.0, 67.0])
+    kwargs = {"election_date": pd.Timestamp("2027-04-11"), "value_column": "estimate_percent", "recent_days": 30}
+
+    anchored = exploratory_extension(frame, anchor_value=67.5, **kwargs)
+    runaway = exploratory_extension(frame, anchor_value=90.0, **kwargs)
+
+    assert anchored is not None and runaway is not None
+    assert anchored.y.iloc[0] == pytest.approx(67.5)
+    assert anchored.y.iloc[-1] == pytest.approx(67.5)
+    assert runaway.y.iloc[0] == pytest.approx(69.0)
+
+
 def test_dynamic_poll_bias_correction_targets_all_rows_with_model_fallbacks() -> None:
     frame = pd.DataFrame(
         [

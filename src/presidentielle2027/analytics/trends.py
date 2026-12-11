@@ -134,10 +134,13 @@ def _weighted_linear_trend(sample: pd.DataFrame, weights: np.ndarray) -> _Linear
     dof = max(len(y) - 2, 1)
     variance = float(np.sum(w * residuals**2) / np.sum(w) * len(y) / dof)
     slope_se = float(np.sqrt(variance * np.linalg.inv(normal / np.sum(w) * len(y))[1, 1]))
+    slope = float(beta[1])
+    # A perfect straight line has a zero (or round-off) standard error: still a trend.
+    exact_line = slope_se <= 1e-12 * abs(slope)
     significant = (
         len(y) >= MIN_POINTS_FOR_SLOPE
-        and slope_se > 0.0
-        and abs(float(beta[1])) >= EXTENSION_SLOPE_Z * slope_se
+        and abs(slope) > 1e-9
+        and (exact_line or abs(slope) >= EXTENSION_SLOPE_Z * slope_se)
     )
     return _LinearTrend(float(beta[0]), float(beta[1]), slope_se, float(np.sqrt(variance)), significant)
 
@@ -148,6 +151,7 @@ def _damped_trend_projection(
     election_date: pd.Timestamp,
     recent_days: int,
     clip_upper: float | None,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
     last_date = pd.Timestamp(sample["date"].max())
     if pd.Timestamp(election_date) <= last_date:
@@ -159,12 +163,17 @@ def _damped_trend_projection(
     horizon = ((extension_dates - last_date) / pd.Timedelta(days=1)).to_numpy(dtype=float)
     total_horizon = max(float(horizon[-1]), 1.0)
 
+    values = sample["value"].to_numpy(dtype=float)
+    # Start where the chart's solid curve ends, kept within the recent polls' range so
+    # an edge effect of a high-order polynomial cannot drag the projection.
+    level = trend.level
+    if anchor_value is not None and np.isfinite(anchor_value):
+        level = float(np.clip(anchor_value, values.min(), values.max()))
     slope = trend.slope_per_day if trend.significant else 0.0
     damping = 1.0 - 0.65 * np.clip(horizon / total_horizon, 0.0, 1.0)
-    projected = trend.level + np.cumsum(np.r_[0.0, slope * damping[1:] * np.diff(horizon)])
-    values = sample["value"].to_numpy(dtype=float)
+    projected = level + np.cumsum(np.r_[0.0, slope * damping[1:] * np.diff(horizon)])
     total_change_cap = max(2.5, min(8.0, float(np.ptp(values)) * 1.5 + 1.0))
-    projected = np.clip(projected, trend.level - total_change_cap, trend.level + total_change_cap)
+    projected = np.clip(projected, level - total_change_cap, level + total_change_cap)
     upper_bound = np.inf if clip_upper is None else clip_upper
     projected = np.clip(projected, 0.0, upper_bound)
 
@@ -668,6 +677,7 @@ def polynomial_extension(
     recent_days: int = 31,
     degree: int | None = None,
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
     """Damped linear projection from the recent polls, flat unless the trend is significant.
 
@@ -683,7 +693,7 @@ def polynomial_extension(
     if len(sample.index) < MIN_POINTS_FOR_EXTENSION:
         return None
     weights = _recency_weights(sample) * np.sqrt(sample["points"].to_numpy(dtype=float))
-    return _damped_trend_projection(sample, weights, election_date, recent_days, clip_upper)
+    return _damped_trend_projection(sample, weights, election_date, recent_days, clip_upper, anchor_value)
 
 
 def binned_extension(
@@ -695,6 +705,7 @@ def binned_extension(
     degree: int | None = None,
     window_days: int = 30,
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
     """Same projection on medians of ``window_days`` bins, weighted by their poll count."""
     del degree
@@ -715,7 +726,7 @@ def binned_extension(
     if len(binned.index) < MIN_POINTS_FOR_EXTENSION:
         binned = sample
     weights = _recency_weights(binned) * np.sqrt(binned["points"].to_numpy(dtype=float))
-    return _damped_trend_projection(binned, weights, election_date, recent_days, clip_upper)
+    return _damped_trend_projection(binned, weights, election_date, recent_days, clip_upper, anchor_value)
 
 
 def smooth_candidate_trends(frame: pd.DataFrame) -> pd.DataFrame:
@@ -766,7 +777,9 @@ def exploratory_extension(
     degree: int | None = None,
     method: str = "polynomial",
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
+    """Projection to the election; ``anchor_value`` is the last value of the chart's solid curve."""
     del frac
     if method == "bins":
         return binned_extension(
@@ -777,6 +790,7 @@ def exploratory_extension(
             recent_days=recent_days,
             degree=degree,
             clip_upper=clip_upper,
+            anchor_value=anchor_value,
         )
     return polynomial_extension(
         frame=frame,
@@ -786,4 +800,5 @@ def exploratory_extension(
         recent_days=recent_days,
         degree=degree,
         clip_upper=clip_upper,
+        anchor_value=anchor_value,
     )
