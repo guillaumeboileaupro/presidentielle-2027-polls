@@ -10,6 +10,11 @@ from statsmodels.nonparametric.smoothers_lowess import lowess
 MIN_POINTS_FOR_TREND = 5
 MIN_POINTS_FOR_EXTENSION = 2
 TARGET_POINTS_FOR_EXTENSION = 5
+# Projection to the election: a damped linear trend on real dates over at least this window.
+EXTENSION_WINDOW_DAYS = 90
+# Below this many dated points, or below EXTENSION_SLOPE_Z standard errors, the projection is flat.
+MIN_POINTS_FOR_SLOPE = 4
+EXTENSION_SLOPE_Z = 2.0
 MAX_AUTO_POLYNOMIAL_DEGREE = 15
 
 
@@ -73,63 +78,115 @@ def _prepare_binned(prepared: pd.DataFrame, window_days: int = 30) -> pd.DataFra
     return grouped
 
 
-def _build_extension_sample(
-    prepared: pd.DataFrame,
-    recent_days: int,
-    target_points: int = TARGET_POINTS_FOR_EXTENSION,
-) -> pd.DataFrame:
-    if prepared.empty:
-        return prepared
-
-    cutoff = prepared["date"].max() - pd.Timedelta(days=recent_days)
-    recent = prepared.loc[prepared["date"] >= cutoff].copy()
-    if len(recent.index) < MIN_POINTS_FOR_EXTENSION:
-        recent = prepared.tail(target_points).copy()
-    else:
-        recent = recent.tail(target_points).copy()
-    if len(recent.index) < MIN_POINTS_FOR_EXTENSION:
-        return recent
-
-    actual_span = float(recent["date_num"].max() - recent["date_num"].min()) if len(recent.index) > 1 else 0.0
-    synthetic_span = max(actual_span, float(min(recent_days, 28)))
-    synthetic_offsets = np.linspace(0.0, synthetic_span, num=len(recent.index))
-
-    recent = recent.reset_index(drop=True)
-    recent["date_num"] = synthetic_offsets
-    recent["date"] = recent["date"].max() - pd.to_timedelta(synthetic_span - synthetic_offsets, unit="D")
-    return recent
+def _per_date_medians(dates: pd.Series, values: pd.Series) -> pd.DataFrame:
+    """One point per publication date: the median of the polls (scenarios, institutes) of that day."""
+    frame = pd.DataFrame(
+        {"date": pd.to_datetime(dates, errors="coerce"), "value": pd.to_numeric(values, errors="coerce")}
+    ).dropna()
+    if frame.empty:
+        return frame.assign(points=pd.Series(dtype=int))
+    return (
+        frame.groupby("date")
+        .agg(value=("value", "median"), points=("value", "size"))
+        .reset_index()
+        .sort_values("date", ignore_index=True)
+    )
 
 
-def _linear_projection_from_recent(
-    recent_dates: pd.Series,
-    recent_values: np.ndarray,
+def _build_extension_sample(per_date: pd.DataFrame, recent_days: int) -> pd.DataFrame:
+    """Real-dated points of the trend window: at least EXTENSION_WINDOW_DAYS, else the last polls."""
+    if per_date.empty:
+        return per_date
+    window_days = max(int(recent_days), EXTENSION_WINDOW_DAYS)
+    cutoff = per_date["date"].max() - pd.Timedelta(days=window_days)
+    recent = per_date.loc[per_date["date"] >= cutoff]
+    if len(recent.index) < TARGET_POINTS_FOR_EXTENSION:
+        recent = per_date.tail(TARGET_POINTS_FOR_EXTENSION)
+    return recent.reset_index(drop=True)
+
+
+@dataclass(frozen=True)
+class _LinearTrend:
+    level: float
+    slope_per_day: float
+    slope_se_per_day: float
+    residual_sd: float
+    significant: bool
+
+
+def _weighted_linear_trend(sample: pd.DataFrame, weights: np.ndarray) -> _LinearTrend:
+    """Weighted least squares on real dates, x = days before the last point.
+
+    The slope is kept only when |slope| >= EXTENSION_SLOPE_Z * its standard error,
+    so the dispersion between institutes cannot by itself create a trend.
+    """
+    x = ((sample["date"] - sample["date"].max()) / pd.Timedelta(days=1)).to_numpy(dtype=float)
+    y = sample["value"].to_numpy(dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if len(y) < 2 or float(np.ptp(x)) == 0.0:
+        level = float(np.average(y, weights=w))
+        sd = float(np.sqrt(np.average((y - level) ** 2, weights=w))) if len(y) > 1 else 1.0
+        return _LinearTrend(level, 0.0, float("inf"), sd, False)
+    design = np.column_stack([np.ones_like(x), x])
+    normal = design.T @ (design * w[:, None])
+    beta = np.linalg.solve(normal, design.T @ (w * y))
+    residuals = y - design @ beta
+    dof = max(len(y) - 2, 1)
+    variance = float(np.sum(w * residuals**2) / np.sum(w) * len(y) / dof)
+    slope_se = float(np.sqrt(variance * np.linalg.inv(normal / np.sum(w) * len(y))[1, 1]))
+    slope = float(beta[1])
+    # A perfect straight line has a zero (or round-off) standard error: still a trend.
+    exact_line = slope_se <= 1e-12 * abs(slope)
+    significant = (
+        len(y) >= MIN_POINTS_FOR_SLOPE
+        and abs(slope) > 1e-9
+        and (exact_line or abs(slope) >= EXTENSION_SLOPE_Z * slope_se)
+    )
+    return _LinearTrend(float(beta[0]), float(beta[1]), slope_se, float(np.sqrt(variance)), significant)
+
+
+def _damped_trend_projection(
+    sample: pd.DataFrame,
+    weights: np.ndarray,
     election_date: pd.Timestamp,
-    clip_upper: float | None = 100.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    last_date = pd.Timestamp(recent_dates.iloc[-1])
-    first_date = pd.Timestamp(recent_dates.iloc[0])
+    recent_days: int,
+    clip_upper: float | None,
+    anchor_value: float | None = None,
+) -> ExploratoryExtension | None:
+    last_date = pd.Timestamp(sample["date"].max())
+    if pd.Timestamp(election_date) <= last_date:
+        return None
+    trend = _weighted_linear_trend(sample, weights)
     extension_dates = pd.date_range(last_date, pd.Timestamp(election_date), freq="D")
-
     if len(extension_dates) < 2:
         extension_dates = pd.DatetimeIndex([last_date, pd.Timestamp(election_date)])
+    horizon = ((extension_dates - last_date) / pd.Timedelta(days=1)).to_numpy(dtype=float)
+    total_horizon = max(float(horizon[-1]), 1.0)
 
-    span_days = max(float((last_date - first_date) / pd.Timedelta(days=1)), 1.0)
-    anchor_value = float(recent_values[-1])
-    raw_slope = float(recent_values[-1] - recent_values[0]) / span_days
-    slope_cap = max(float(np.ptp(recent_values)) / span_days, 0.02)
-    daily_slope = float(np.clip(raw_slope, -slope_cap, slope_cap))
-    total_change_cap = max(2.5, min(8.0, float(np.ptp(recent_values)) * 1.5 + 1.0))
+    values = sample["value"].to_numpy(dtype=float)
+    # Start where the chart's solid curve ends, kept within the recent polls' range so
+    # an edge effect of a high-order polynomial cannot drag the projection.
+    level = trend.level
+    if anchor_value is not None and np.isfinite(anchor_value):
+        level = float(np.clip(anchor_value, values.min(), values.max()))
+    slope = trend.slope_per_day if trend.significant else 0.0
+    damping = 1.0 - 0.65 * np.clip(horizon / total_horizon, 0.0, 1.0)
+    projected = level + np.cumsum(np.r_[0.0, slope * damping[1:] * np.diff(horizon)])
+    total_change_cap = max(2.5, min(8.0, float(np.ptp(values)) * 1.5 + 1.0))
+    projected = np.clip(projected, level - total_change_cap, level + total_change_cap)
+    upper_bound = np.inf if clip_upper is None else clip_upper
+    projected = np.clip(projected, 0.0, upper_bound)
 
-    horizon_days = ((extension_dates - last_date) / pd.Timedelta(days=1)).to_numpy(dtype=float)
-    total_horizon = max(float(horizon_days[-1]), 1.0)
-    damping = 1.0 - 0.65 * np.clip(horizon_days / total_horizon, 0.0, 1.0)
-    projected = anchor_value + np.cumsum(np.r_[0.0, daily_slope * damping[1:]])
-    projected = np.clip(projected, anchor_value - total_change_cap, anchor_value + total_change_cap)
-    if clip_upper is None:
-        projected = np.clip(projected, 0.0, None)
-    else:
-        projected = np.clip(projected, 0.0, clip_upper)
-    return extension_dates.to_numpy(), projected
+    growth = np.linspace(1.0, 1.7, num=len(extension_dates))
+    uncertainty = np.clip(trend.residual_sd * growth, 0.8, 12.0)
+    return ExploratoryExtension(
+        x=pd.Series(extension_dates.to_numpy()),
+        y=pd.Series(projected),
+        lower=pd.Series(np.clip(projected - uncertainty, 0.0, None)),
+        upper=pd.Series(np.clip(projected + uncertainty, 0.0, upper_bound)),
+        points_used=int(len(sample.index)),
+        recent_days=recent_days,
+    )
 
 
 def _select_polynomial_degree(point_count: int, preferred_degree: int | None = None) -> int:
@@ -620,44 +677,23 @@ def polynomial_extension(
     recent_days: int = 31,
     degree: int | None = None,
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
-    prepared = _prepare_xy(frame[date_column], frame[value_column])
-    if len(prepared.index) < MIN_POINTS_FOR_EXTENSION:
-        return None
+    """Damped linear projection from the recent polls, flat unless the trend is significant.
 
-    recent = _build_extension_sample(prepared, recent_days=recent_days)
-    if len(recent.index) < MIN_POINTS_FOR_EXTENSION:
+    ``degree`` is kept for the views' signature: the chart's polynomial order no
+    longer drives the projection, because a high-order fit through a handful of
+    recent polls only extrapolates their noise.
+    """
+    del degree
+    per_date = _per_date_medians(frame[date_column], frame[value_column])
+    if len(per_date.index) < MIN_POINTS_FOR_EXTENSION:
         return None
-
-    polynomial, _ = _fit_polynomial(
-        recent,
-        weights=_recency_weights(recent),
-        degree=degree,
-        min_points=MIN_POINTS_FOR_EXTENSION,
-    )
-    if polynomial is None:
+    sample = _build_extension_sample(per_date, recent_days=recent_days)
+    if len(sample.index) < MIN_POINTS_FOR_EXTENSION:
         return None
-
-    if pd.Timestamp(election_date) <= pd.Timestamp(recent["date"].max()):
-        return None
-
-    if clip_upper is None:
-        fitted_recent = np.clip(polynomial(recent["date_num"].to_numpy(dtype=float)), 0.0, None)
-    else:
-        fitted_recent = np.clip(polynomial(recent["date_num"].to_numpy(dtype=float)), 0.0, clip_upper)
-    extension_dates, extension_y = _linear_projection_from_recent(recent["date"], fitted_recent, election_date, clip_upper=clip_upper)
-    residuals = recent["value"].to_numpy(dtype=float) - fitted_recent
-    sigma = float(np.nanstd(residuals)) if len(residuals) > 1 else 1.0
-    growth = np.linspace(1.0, 1.7, num=len(extension_dates))
-    uncertainty = np.clip(sigma * growth, 0.8, 12.0)
-    return ExploratoryExtension(
-        x=pd.Series(extension_dates),
-        y=pd.Series(extension_y),
-        lower=pd.Series(np.clip(extension_y - uncertainty, 0.0, None)),
-        upper=pd.Series(np.clip(extension_y + uncertainty, 0.0, clip_upper) if clip_upper is not None else np.clip(extension_y + uncertainty, 0.0, None)),
-        points_used=int(len(recent.index)),
-        recent_days=recent_days,
-    )
+    weights = _recency_weights(sample) * np.sqrt(sample["points"].to_numpy(dtype=float))
+    return _damped_trend_projection(sample, weights, election_date, recent_days, clip_upper, anchor_value)
 
 
 def binned_extension(
@@ -669,49 +705,28 @@ def binned_extension(
     degree: int | None = None,
     window_days: int = 30,
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
-    prepared = _prepare_xy(frame[date_column], frame[value_column])
-    if len(prepared.index) < MIN_POINTS_FOR_EXTENSION:
+    """Same projection on medians of ``window_days`` bins, weighted by their poll count."""
+    del degree
+    per_date = _per_date_medians(frame[date_column], frame[value_column])
+    if len(per_date.index) < MIN_POINTS_FOR_EXTENSION:
         return None
-
-    recent = _build_extension_sample(prepared, recent_days=recent_days)
-    if len(recent.index) < MIN_POINTS_FOR_EXTENSION:
+    sample = _build_extension_sample(per_date, recent_days=recent_days)
+    if len(sample.index) < MIN_POINTS_FOR_EXTENSION:
         return None
-
-    recent_binned = _prepare_binned(recent, window_days=window_days)
-    if len(recent_binned.index) < 2:
-        recent_binned = _prepare_binned(recent, window_days=max(7, window_days // 2))
-    if len(recent_binned.index) < 2:
-        recent_binned = recent.copy()
-
-    polynomial, _ = _fit_polynomial(
-        recent_binned,
-        degree=degree,
-        min_points=MIN_POINTS_FOR_EXTENSION,
+    base = sample["date"].min()
+    bins = np.floor((sample["date"] - base) / pd.Timedelta(days=max(int(window_days), 1))).astype(int)
+    binned = (
+        sample.assign(bin=bins)
+        .groupby("bin")
+        .agg(date=("date", "max"), value=("value", "median"), points=("points", "sum"))
+        .reset_index(drop=True)
     )
-    if polynomial is None:
-        return None
-
-    if pd.Timestamp(election_date) <= pd.Timestamp(recent_binned["date"].max()):
-        return None
-
-    if clip_upper is None:
-        fitted_recent = np.clip(polynomial(recent_binned["date_num"].to_numpy(dtype=float)), 0.0, None)
-    else:
-        fitted_recent = np.clip(polynomial(recent_binned["date_num"].to_numpy(dtype=float)), 0.0, clip_upper)
-    extension_dates, extension_y = _linear_projection_from_recent(recent_binned["date"], fitted_recent, election_date, clip_upper=clip_upper)
-    residuals = recent_binned["value"].to_numpy(dtype=float) - fitted_recent
-    sigma = float(np.nanstd(residuals)) if len(residuals) > 1 else 1.0
-    growth = np.linspace(1.0, 1.7, num=len(extension_dates))
-    uncertainty = np.clip(sigma * growth, 0.8, 12.0)
-    return ExploratoryExtension(
-        x=pd.Series(extension_dates),
-        y=pd.Series(extension_y),
-        lower=pd.Series(np.clip(extension_y - uncertainty, 0.0, None)),
-        upper=pd.Series(np.clip(extension_y + uncertainty, 0.0, clip_upper) if clip_upper is not None else np.clip(extension_y + uncertainty, 0.0, None)),
-        points_used=int(len(recent_binned.index)),
-        recent_days=recent_days,
-    )
+    if len(binned.index) < MIN_POINTS_FOR_EXTENSION:
+        binned = sample
+    weights = _recency_weights(binned) * np.sqrt(binned["points"].to_numpy(dtype=float))
+    return _damped_trend_projection(binned, weights, election_date, recent_days, clip_upper, anchor_value)
 
 
 def smooth_candidate_trends(frame: pd.DataFrame) -> pd.DataFrame:
@@ -762,7 +777,9 @@ def exploratory_extension(
     degree: int | None = None,
     method: str = "polynomial",
     clip_upper: float | None = 100.0,
+    anchor_value: float | None = None,
 ) -> ExploratoryExtension | None:
+    """Projection to the election; ``anchor_value`` is the last value of the chart's solid curve."""
     del frac
     if method == "bins":
         return binned_extension(
@@ -773,6 +790,7 @@ def exploratory_extension(
             recent_days=recent_days,
             degree=degree,
             clip_upper=clip_upper,
+            anchor_value=anchor_value,
         )
     return polynomial_extension(
         frame=frame,
@@ -782,4 +800,5 @@ def exploratory_extension(
         recent_days=recent_days,
         degree=degree,
         clip_upper=clip_upper,
+        anchor_value=anchor_value,
     )

@@ -121,7 +121,7 @@ def test_bounded_score_keeps_its_own_upper_bound_and_a_clean_candidate_name(tmp_
     assert bonnal["parse_status"] == "bounded_estimate"
     assert bonnal["upper_bound_percent"] == pytest.approx(1.0)
 
-    lisnard = by_name.loc["Lisnard"]
+    lisnard = by_name.loc["David Lisnard"]
     assert lisnard["estimate_percent"] == pytest.approx(2.0)
     assert lisnard["parse_status"] == "parsed"
     assert pd.isna(lisnard["upper_bound_percent"])

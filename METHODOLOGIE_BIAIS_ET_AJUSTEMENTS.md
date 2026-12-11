@@ -532,42 +532,44 @@ Le nom `lowess` a été conservé pour compatibilité avec le reste du code, mai
 
 La prolongation visible jusqu’au scrutin est calculée par :
 
-- `polynomial_extension(...)`
+- `polynomial_extension(...)` (modèle « Polynôme ») ou `binned_extension(...)` (« Classes temporelles »)
 
 et exposée dans les vues via :
 
 - `exploratory_extension(...)`
 
-### 13.1. Fenêtre récente
+L’ordre polynomial choisi dans la vue règle la courbe lissée, **pas** la prolongation : un polynôme d’ordre élevé ajusté sur quelques sondages récents ne fait qu’extrapoler leur bruit (décembre 2026 : Le Pen 67 → 73 %, Mélenchon 33 → 27 %, sans aucune tendance significative).
 
-Le calcul est limité au dernier segment récent, par défaut :
+### 13.1. Échantillon
 
-- `recent_days = 31`
+- un point par date de publication : la **médiane** des sondages (instituts, hypothèses) de ce jour ;
+- les **vraies dates** sont conservées ;
+- fenêtre : au moins `90` jours (`EXTENSION_WINDOW_DAYS`) ; si elle contient moins de `5` dates, les `5` dernières dates ;
+- en « Classes temporelles », médianes par classes de `30` jours, pondérées par leur nombre de sondages.
 
-Donc la prolongation n’utilise pas toute l’histoire du graphe, seulement la dynamique du dernier mois.
+### 13.2. Tendance
 
-### 13.2. Condition minimale
+Régression linéaire pondérée (poids de récence `1 / (1 + âge/45 j)` × √nombre de sondages du jour) :
 
-La prolongation nécessite actuellement :
+- niveau de départ = fin de la courbe pleine affichée (`anchor_value`), ramenée dans l’intervalle des sondages récents pour neutraliser un effet de bord du polynôme ; à défaut, valeur de la droite à la dernière date ;
+- la pente n’est retenue que si `|pente| ≥ 2 × erreur-type` et au moins `4` dates (une droite parfaite, d’erreur-type nulle, est retenue) ; sinon la prolongation est **plate** ;
+- une pente retenue est amortie (`1 − 0,65 × horizon relatif`) et la variation totale bornée entre `2,5` et `8` points selon la dispersion récente.
 
-- au moins `5` points sur la série totale ;
-- au moins `3` points sur la fenêtre récente.
+« Plate » signifie « pas de tendance démontrée », pas « pas de tendance ». Mesure par simulation (30 sondages sur 120 jours, 6 instituts avec effets maison d’écart-type 2 points, bruit d’échantillonnage 1,5 point, 400 tirages) :
+
+| Tendance vraie | Pente retenue | Mouvement projeté (médiane) |
+|---|---|---|
+| nulle | 7 % des cas (p95 du mouvement : 2,4 pts) | 0 |
+| +0,5 pt / 30 j | 24 % | 0 |
+| +1 pt / 30 j | 72 % | +3,2 pts |
+
+Une dynamique lente mais réelle reste donc souvent affichée à plat.
+
+Les deux candidats d’un duel reçoivent des droites dont la somme reste à 100 % si leurs sondages somment à 100.
 
 ### 13.3. Bande d’incertitude
 
-Le code calcule :
-
-1. les résidus sur la fenêtre récente ;
-2. un écart-type `sigma` ;
-3. une croissance de l’incertitude de `1.0` à `1.7` sur l’horizon prolongé ;
-4. une bande bornée entre `0.8` et `12.0` points.
-
-Les bornes affichées sont :
-
-```python
-lower = clip(extension_y - uncertainty, 0, 100)
-upper = clip(extension_y + uncertainty, 0, 100)
-```
+Écart-type pondéré des résidus `sigma`, multiplié de `1.0` à `1.7` sur l’horizon et borné entre `0.8` et `12.0` points. Cette bande n’est pas calibrée sur des campagnes passées : elle décrit la dispersion récente, pas l’évolution possible de l’opinion d’ici au scrutin.
 
 ### 13.4. Nature de la prolongation
 
@@ -575,7 +577,7 @@ La prolongation :
 
 - est un scénario exploratoire ;
 - n’est pas une prévision électorale validée ;
-- dépend fortement de la densité des points du dernier mois ;
+- dépend de la densité des sondages des trois derniers mois ;
 - peut ne pas être affichée si la base récente est trop pauvre.
 
 ## 14. Contrôles qualité du dataset corrigé
