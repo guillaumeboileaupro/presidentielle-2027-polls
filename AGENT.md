@@ -11,6 +11,9 @@ Operational guidance for automated contributors, coding agents and future mainta
   `git worktree` outside the canonical checkout. Keep clones and backups outside it.
 - Never commit directly on `main` or force-push. Preserve local changes and
   investigate unexpected Git state before proceeding.
+- After the agent's branch is pushed, remove its worktree with
+  `./scripts/cleanup_agent_worktree.py <root> <worktree> refs/remotes/origin/<branch>`.
+  It refuses any worktree that still holds changes, untracked or ignored files, or unpushed commits.
 
 ## Mission
 
