@@ -46,6 +46,9 @@ POLLING_COMPANY_ALIASES: dict[str, str] = {
     "harris interactive": "Harris Interactive",
     "harris-interactive": "Harris Interactive",
     "ifop": "Ifop",
+    "opinionway": "OpinionWay",
+    # Typo present in the French Wikipedia second-round tables (December 2026).
+    "opinonway": "OpinionWay",
 }
 
 
@@ -73,6 +76,7 @@ CANDIDATE_ALIASES: dict[str, str] = {
     "Édouard Philippe": "Édouard Philippe",
     "Attal": "Gabriel Attal",
     "Gabriel Attal": "Gabriel Attal",
+    "Villepin": "Dominique de Villepin",
     "de Villepin": "Dominique de Villepin",
     "Dominique de Villepin": "Dominique de Villepin",
     "Retailleau": "Bruno Retailleau",

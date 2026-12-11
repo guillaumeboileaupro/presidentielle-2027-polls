@@ -41,6 +41,7 @@ from presidentielle2027.extraction.canonicalization import (
     is_generic_bloc_label,
 )
 from presidentielle2027.extraction.excel_parser import (
+    drop_rows_superseded_by_raw,
     raw_wikipedia_2027_tables_to_normalized_dataframe,
 )
 
@@ -278,18 +279,7 @@ def _merge_dashboard_with_latest_raw_frame(base_frame: pd.DataFrame, raw_frame: 
     if raw_frame.empty:
         return base_frame
 
-    cleaned_base = base_frame.copy()
-    if "poll_id" in cleaned_base.columns:
-        raw_poll_mask = cleaned_base["poll_id"].fillna("").astype(str).str.startswith(("RAW-FR-", "RAW-SR-"))
-        superseded_first_round = pd.Series(False, index=cleaned_base.index)
-        if "round" in cleaned_base.columns and raw_frame["round"].eq("first_round").any():
-            legacy_v2_poll = cleaned_base["poll_id"].fillna("").astype(str).str.startswith(("V2-FR-", "V2-SP-"))
-            superseded_first_round = legacy_v2_poll & cleaned_base["round"].eq("first_round")
-            if "source_name" in cleaned_base.columns:
-                superseded_first_round |= cleaned_base["source_name"].eq("wikipedia_excel_v2") & cleaned_base[
-                    "round"
-                ].eq("first_round")
-        cleaned_base = cleaned_base.loc[~(raw_poll_mask | superseded_first_round)].copy()
+    cleaned_base = drop_rows_superseded_by_raw(base_frame, raw_frame)
 
     merged = pd.concat([cleaned_base, raw_frame], ignore_index=True, sort=False)
     parse_status = merged.get(
