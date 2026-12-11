@@ -2,6 +2,16 @@
 
 Operational guidance for automated contributors, coding agents and future maintainers working on `presidentielle-2027-polls`.
 
+## Git workspace rules
+
+- From the checkout root, run `./scripts/check_git_workspace.py` before agent work.
+  Stop on unexpected divergence and inspect the refs after fetching `origin`.
+  The script checks local refs and never fetches on its own.
+- Use one branch and one pull request per agent. Create linked checkouts with
+  `git worktree` outside the canonical checkout. Keep clones and backups outside it.
+- Never commit directly on `main` or force-push. Preserve local changes and
+  investigate unexpected Git state before proceeding.
+
 ## Mission
 
 The repository exists to build a maintainable polling data pipeline for the 2027 French presidential election.
