@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import shutil
 import time
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from presidentielle2027.db.init_db import init_database
 from presidentielle2027.db.session import get_engine
 from presidentielle2027.extraction.coverage import build_coverage_report_from_csv
 from presidentielle2027.extraction.excel_parser import (
+    drop_rows_superseded_by_raw,
     raw_wikipedia_2027_tables_to_normalized_dataframe,
     workbook_to_normalized_dataframe,
 )
@@ -285,9 +287,41 @@ def _refresh_normalized_dataset(settings: Settings) -> tuple[Path, Path]:
     )
 
 
+class InvalidNormalizedDatasetError(ValueError):
+    """The freshly parsed dataset is not safe to publish; the previous one is kept."""
+
+
+def validate_normalized_frame(frame: pd.DataFrame) -> None:
+    """Refuse to publish a dataset whose parsing visibly went wrong.
+
+    A change in the Wikipedia table layout once turned every candidate into
+    ``Unnamed: N_level_1`` and corrupted the decimals. Publishing such a dataset
+    replaces good data with wrong data, so the refresh fails instead.
+    """
+    if frame.empty:
+        raise InvalidNormalizedDatasetError("normalized dataset is empty")
+    candidate = frame.get("candidate_name", pd.Series(dtype=str)).fillna("").astype(str)
+    unnamed = int(candidate.str.startswith("Unnamed:").sum())
+    if unnamed:
+        raise InvalidNormalizedDatasetError(f"{unnamed} rows have an unresolved table header as candidate name")
+    estimate = pd.to_numeric(frame.get("estimate_percent", pd.Series(dtype=float)), errors="coerce")
+    out_of_range = int(((estimate < 0) | (estimate > 100)).sum())
+    if out_of_range:
+        raise InvalidNormalizedDatasetError(f"{out_of_range} percentages fall outside 0-100")
+
+
+def _atomic_to_csv(frame: pd.DataFrame, path: Path) -> None:
+    """Write ``path`` through a temporary file so readers never see a partial CSV."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    frame.to_csv(temporary, index=False)
+    os.replace(temporary, path)
+
+
 def _write_processed_frame(frame: pd.DataFrame, output_path: Path) -> None:
     before = frame.copy()
     migrated = canonicalize_normalized_frame(before)
+    validate_normalized_frame(migrated)
     if output_path.exists():
         existing = pd.read_csv(output_path, nrows=1)
         old_version = pd.to_numeric(
@@ -297,15 +331,14 @@ def _write_processed_frame(frame: pd.DataFrame, output_path: Path) -> None:
         backup_path = output_path.with_suffix(f"{output_path.suffix}.v1.bak")
         if int(old_version.max()) < NORMALIZATION_VERSION and not backup_path.exists():
             shutil.copy2(output_path, backup_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    migrated.to_csv(output_path, index=False)
-    build_migration_report(before, migrated).to_csv(
+    _atomic_to_csv(migrated, output_path)
+    _atomic_to_csv(
+        build_migration_report(before, migrated),
         output_path.parent / f"{output_path.stem}_migration_report.csv",
-        index=False,
     )
-    build_percentage_correction_report(migrated).to_csv(
+    _atomic_to_csv(
+        build_percentage_correction_report(migrated),
         output_path.parent / "poll_percentage_correction_report.csv",
-        index=False,
     )
 
     # Keep the historical filename as a compatibility mirror.  Several documented
@@ -314,10 +347,10 @@ def _write_processed_frame(frame: pd.DataFrame, output_path: Path) -> None:
     # had received the recent polls.
     if output_path.name == "wikipedia_2027_polls_normalized_v2.csv":
         legacy_path = output_path.with_name("wikipedia_2027_polls_normalized.csv")
-        migrated.to_csv(legacy_path, index=False)
-        build_migration_report(before, migrated).to_csv(
+        _atomic_to_csv(migrated, legacy_path)
+        _atomic_to_csv(
+            build_migration_report(before, migrated),
             legacy_path.parent / f"{legacy_path.stem}_migration_report.csv",
-            index=False,
         )
 
 
@@ -328,18 +361,7 @@ def _merge_with_latest_raw_wikipedia_tables(frame: pd.DataFrame, raw_dir: Path) 
     if raw_frame.empty:
         return frame
 
-    cleaned_frame = frame.copy()
-    if "poll_id" in cleaned_frame.columns:
-        raw_poll_mask = cleaned_frame["poll_id"].fillna("").astype(str).str.startswith(("RAW-FR-", "RAW-SR-"))
-        superseded_first_round = pd.Series(False, index=cleaned_frame.index)
-        if "round" in cleaned_frame.columns and raw_frame["round"].eq("first_round").any():
-            legacy_v2_poll = cleaned_frame["poll_id"].fillna("").astype(str).str.startswith(("V2-FR-", "V2-SP-"))
-            superseded_first_round = legacy_v2_poll & cleaned_frame["round"].eq("first_round")
-            if "source_name" in cleaned_frame.columns:
-                superseded_first_round |= cleaned_frame["source_name"].eq("wikipedia_excel_v2") & cleaned_frame[
-                    "round"
-                ].eq("first_round")
-        cleaned_frame = cleaned_frame.loc[~(raw_poll_mask | superseded_first_round)].copy()
+    cleaned_frame = drop_rows_superseded_by_raw(frame, raw_frame)
 
     merged = pd.concat([cleaned_frame, raw_frame], ignore_index=True, sort=False)
     merged = merged.drop_duplicates(
