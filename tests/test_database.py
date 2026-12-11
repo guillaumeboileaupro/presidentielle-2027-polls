@@ -109,3 +109,23 @@ def test_database_full_replacement_refuses_empty_snapshot(tmp_path) -> None:
         assert len(session.scalars(select(PollResult)).all()) == len(records)
     finally:
         session.close()
+
+
+def test_database_results_frame_carries_fieldwork_dates_and_source(tmp_path) -> None:
+    from presidentielle2027.analytics.polling_average import load_results_dataframe
+    from presidentielle2027.db.session import get_engine
+
+    database_url = f"sqlite:///{tmp_path / 'frame.sqlite3'}"
+    init_database(database_url)
+    session = get_session_factory(database_url)()
+    records = normalize_csv_file(Path("data/processed/sample_polls.csv"))
+    try:
+        normalize_to_database(records, session)
+    finally:
+        session.close()
+
+    frame = load_results_dataframe(get_engine(database_url))
+
+    for column in ("fieldwork_start_date", "fieldwork_end_date", "source_name", "source_url"):
+        assert column in frame.columns
+    assert frame["fieldwork_end_date"].notna().any()

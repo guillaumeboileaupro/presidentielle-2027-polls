@@ -234,6 +234,20 @@ def test_raw_snapshot_replaces_matching_legacy_duels_but_keeps_older_ones() -> N
     assert kept["poll_id"].tolist() == ["V2-SR-IFOP-099"]
 
 
+def test_base_frame_without_fieldwork_dates_keeps_legacy_duels() -> None:
+    """The database frame once lacked fieldwork dates; that must not crash the merge."""
+    base = pd.DataFrame(
+        [_row("V2-SR-IFOP-001", "second_round", "Ifop", "2026-05-21", "Marine Le Pen", 64, "wikipedia_excel_v2")]
+    ).drop(columns=["fieldwork_end_date"])
+    raw = pd.DataFrame(
+        [_row("RAW-SR-IFOP-13-004", "second_round", "Ifop", "2026-05-21", "Marine Le Pen", 64, "wikipedia_fr_raw_tables")]
+    )
+
+    kept = drop_rows_superseded_by_raw(base, raw)
+
+    assert kept["poll_id"].tolist() == ["V2-SR-IFOP-001"]
+
+
 # --- publication -------------------------------------------------------------------------
 
 
