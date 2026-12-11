@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
-"""Inventory agent worktrees and remove the finished ones without losing work.
+"""Keep this repository free of git worktrees, without ever losing work.
+
+Project rule: agents work on a branch in the main checkout and never create a
+linked worktree. This script enforces it for Claude Code and Codex:
+
+- ``hook`` on PreToolUse denies ``git worktree add`` (also inside ``sh -c``)
+  and Claude Code's ``EnterWorktree`` tool;
+- ``hook`` on Stop / SessionEnd, and the git post-merge hook, remove every
+  linked worktree that can go without losing anything, and report the others.
 
 Commands (run from any checkout of the repository):
 
     list     [--fetch]             show every worktree and what cleanup would do
     prune    [--fetch] [--dry-run] remove every finished worktree
-    hook     [--fetch]             end-of-task hook for Claude Code and Codex
-                                   (reads the hook JSON on stdin, never blocks)
+    hook     [--fetch]             hook for Claude Code and Codex (reads the hook
+                                   JSON on stdin): denies worktree creation on
+                                   PreToolUse, cleans up on any other event
     remove   <worktree>            remove one worktree the agent declares finished
     install-hooks                  install the git post-merge hook and the
                                    local Codex hook file (.codex/hooks.json)
@@ -23,9 +32,7 @@ reason is printed. Removal never uses --force:
 - it has no change, no untracked file, and no ignored file other than caches;
 - its work is in the base branch (default ``origin/main``): regular merge,
   rebase merge (every commit has an equivalent patch) or squash merge (one base
-  commit carries the same overall patch);
-- automatic cleanup also requires that a commit was made in the worktree, so a
-  worktree created for a task that has not started yet is never removed.
+  commit carries the same overall patch).
 
 Running it again is harmless: what is already removed is simply not listed.
 """
@@ -49,7 +56,12 @@ DEFAULT_BASE = "refs/remotes/origin/main"
 CACHE_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "htmlcov"}
 CACHE_FILES = {".coverage"}
 CACHE_SUFFIXES = (".pyc", ".pyo")
-WORK_REFLOG_PREFIXES = ("commit", "merge", "cherry-pick", "rebase", "pull", "revert", "am")
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+GIT_OPTIONS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+DENY_REASON = (
+    "Worktrees are not used in this repository: work on a branch in the main checkout "
+    "(git switch -c <type>/<topic>). See AGENT.md, Git workspace rules."
+)
 LOG_NAME = "agent-worktree-cleanup.log"
 LOCK_NAME = "agent-worktree-cleanup.lock"
 HOOK_MARKER = "Installed by scripts/cleanup_agent_worktree.py install-hooks"
@@ -164,9 +176,51 @@ def local_files(path: Path) -> tuple[list[str], list[str]]:
     return changed, ignored
 
 
-def has_recorded_work(path: Path) -> bool:
-    subjects = git(path, "reflog", "--format=%gs", "HEAD", check=False).splitlines()
-    return any(subject.startswith(WORK_REFLOG_PREFIXES) for subject in subjects)
+def creates_worktree(command: str, depth: int = 0) -> bool:
+    """Recognize ``git [options] worktree add`` in a shell command line."""
+    if depth > 4:
+        return False
+    lexer = shlex.shlex(command.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return "worktree" in command and "add" in command
+    for index, token in enumerate(tokens):
+        name = os.path.basename(token)
+        tail = tokens[index + 1 :]
+        if name in SHELLS:
+            for flag, script in zip(tail, tail[1:]):
+                if not flag.startswith("-"):
+                    break
+                if "c" in flag.lstrip("-") and creates_worktree(script, depth + 1):
+                    return True
+        if name != "git":
+            continue
+        offset = 0
+        while offset < len(tail) and tail[offset].startswith("-"):
+            offset += 2 if tail[offset] in GIT_OPTIONS_WITH_VALUE else 1
+        if tail[offset : offset + 2] == ["worktree", "add"]:
+            return True
+    return False
+
+
+def pre_tool_use_decision(payload: dict[str, object]) -> dict[str, object]:
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if isinstance(command, list):
+        command = " ".join(shlex.quote(str(part)) for part in command)
+    if tool == "EnterWorktree" or (isinstance(command, str) and creates_worktree(command)):
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": DENY_REASON,
+            }
+        }
+    return {}
 
 
 def patch_id(repo: Path, diff: str) -> str | None:
@@ -198,7 +252,7 @@ def integration(repo: Path, head: str, base: str) -> str | None:
     return "squash-merged" if branch_patch in ids else None
 
 
-def assess(repo: Path, worktree: Worktree, base: str, *, explicit: bool = False) -> Verdict:
+def assess(repo: Path, worktree: Worktree, base: str) -> Verdict:
     def keep(reason: str) -> Verdict:
         return Verdict(worktree, "keep", reason)
 
@@ -221,8 +275,6 @@ def assess(repo: Path, worktree: Worktree, base: str, *, explicit: bool = False)
     how = integration(repo, worktree.head, base)
     if how is None:
         return keep(f"commits not integrated into {base}")
-    if not explicit and not has_recorded_work(worktree.path):
-        return keep("no commit made here yet (task not started or in progress)")
     return Verdict(worktree, "remove", f"{how} into {base}")
 
 
@@ -312,7 +364,7 @@ def run_remove(directory: Path, target: Path, base: str) -> list[str]:
     with cleanup_lock(repo) as acquired:
         if not acquired:
             raise CleanupError("another cleanup is running; retry")
-        verdict = assess(repo, registered[target], base, explicit=True)
+        verdict = assess(repo, registered[target], base)
         if verdict.action == "keep":
             raise CleanupError(f"keeping {target}: {verdict.reason}")
         lines = apply(repo, [verdict], dry_run=False)
@@ -320,12 +372,14 @@ def run_remove(directory: Path, target: Path, base: str) -> list[str]:
     return lines
 
 
-def run_hook(base: str, *, fetch: bool) -> dict[str, str]:
-    """Hook entry point: always exit 0 and report through ``systemMessage``."""
+def run_hook(base: str, *, fetch: bool) -> dict[str, object]:
+    """Hook entry point: exit 0 and answer in the Claude Code / Codex hook JSON."""
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError:
         payload = {}
+    if payload.get("hook_event_name") == "PreToolUse":
+        return pre_tool_use_decision(payload)
     directory = Path(payload.get("cwd") or os.getcwd())
     event = str(payload.get("hook_event_name") or "hook")
     if not git_ok(directory, "rev-parse", "--git-dir"):
@@ -369,17 +423,23 @@ def install_hooks(directory: Path) -> list[str]:
     codex_file = repo / ".codex" / "hooks.json"
     command = f"{shlex.quote(str(repo / 'scripts' / 'cleanup_agent_worktree.py'))} hook --fetch"
     config = json.loads(codex_file.read_text()) if codex_file.exists() else {}
-    stop_groups = config.setdefault("hooks", {}).setdefault("Stop", [])
-    present = any(
-        hook.get("command") == command for group in stop_groups for hook in group.get("hooks", [])
-    )
-    if present:
-        lines.append(f"UNCHANGED {codex_file}")
-    else:
-        stop_groups.append({"hooks": [{"type": "command", "command": command, "timeout": 60}]})
+    hooks = config.setdefault("hooks", {})
+    wanted = {
+        "PreToolUse": {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]},
+        "Stop": {"hooks": [{"type": "command", "command": command, "timeout": 60}]},
+    }
+    changed = False
+    for event, group in wanted.items():
+        groups = hooks.setdefault(event, [])
+        if not any(hook.get("command") == command for existing in groups for hook in existing.get("hooks", [])):
+            groups.append(group)
+            changed = True
+    if changed:
         codex_file.parent.mkdir(exist_ok=True)
         codex_file.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
         lines.append(f"INSTALLED {codex_file} (approve it in Codex before it runs)")
+    else:
+        lines.append(f"UNCHANGED {codex_file}")
     return lines
 
 
