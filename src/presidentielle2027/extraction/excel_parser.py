@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from presidentielle2027.extraction.canonicalization import (
     canonicalize_candidate_fields,
+    canonicalize_polling_company,
     is_generic_bloc_label,
 )
 
@@ -320,13 +321,26 @@ def _reconstruct_scenario_percentages(group: pd.DataFrame) -> tuple[pd.Series, b
     return pd.Series(best[2], index=group.index, dtype=float), bool(tied)
 
 
-def _correct_poll_units_by_scenario(frame: pd.DataFrame) -> pd.DataFrame:
-    """Reconstruct percentages at scenario level without discarding polls.
+QUARANTINE_STATUS = "quarantined"
+SCENARIO_TOTAL_TOLERANCE = (95.0, 103.0)
 
-    Wikipedia's HTML tables occasionally lose decimal separators during CSV
-    extraction (10.5 becomes 105) and repeat cells created with ``colspan``.
-    Exact technical duplicates are retained and marked, then a bounded search
-    chooses plausible decimal variants whose total is closest to 100 percent.
+
+def _correct_poll_units_by_scenario(
+    frame: pd.DataFrame,
+    *,
+    allow_decimal_reconstruction: bool = True,
+) -> pd.DataFrame:
+    """Reconstruct or quarantine percentages at scenario level without discarding polls.
+
+    Legacy Excel extractions lost decimal separators (10.5 became 105). For them
+    (``allow_decimal_reconstruction=True``) a bounded search chooses plausible
+    decimal variants whose total is closest to 100 percent.
+
+    Raw Wikipedia tables are now read with the decimal comma preserved, so their
+    values are the published ones and must never be rescaled: an impossible value
+    (above 100) is quarantined and an implausible scenario total is only flagged.
+    The original cell text is always kept in ``raw_text_context``.
+    Repeated ``colspan`` cells are retained and marked as technical duplicates.
     """
     if frame.empty:
         return frame.copy()
@@ -396,6 +410,26 @@ def _correct_poll_units_by_scenario(frame: pd.DataFrame) -> pd.DataFrame:
             corrected.loc[group.index, "scenario_total_after"] = total_before
             continue
 
+        if not allow_decimal_reconstruction:
+            impossible = values_before.gt(100.0)
+            impossible_indexes = values_before.index[impossible]
+            corrected.loc[impossible_indexes, "estimate_percent"] = None
+            corrected.loc[impossible_indexes, "estimate_percent_corrected"] = None
+            corrected.loc[impossible_indexes, "parse_status"] = QUARANTINE_STATUS
+            corrected.loc[impossible_indexes, "parse_error"] = "percentage above 100 in source cell"
+            low, high = SCENARIO_TOTAL_TOLERANCE
+            if impossible.any():
+                reason = "quarantined_impossible_value"
+            elif low <= total_before <= high:
+                reason = "unchanged"
+            else:
+                reason = "scenario_total_aberrant_unchanged"
+            corrected.loc[group.index, "percentage_correction_reason"] = reason
+            corrected.loc[group.index, "scenario_total_after"] = float(
+                values_before.loc[~impossible].sum(min_count=1)
+            )
+            continue
+
         reconstructed, ambiguous = _reconstruct_scenario_percentages(usable)
         option_signatures = usable.apply(
             lambda row: (
@@ -460,16 +494,39 @@ def _latest_wikipedia_fr_2027_table_files(raw_dir: Path) -> list[Path]:
     return sorted(grouped[latest_key], key=lambda path: int(pattern.match(path.name).group(2)))
 
 
+def _header_row_count(frame: pd.DataFrame) -> int:
+    count = 0
+    while count < len(frame) and str(frame.iat[count, 0]).strip() == "Sondeur":
+        count += 1
+    return count
+
+
+def _resolve_column_headers(frame: pd.DataFrame, columns: slice) -> list[str]:
+    """Return one label per column from a multi-row ``pd.read_html`` header.
+
+    pandas flattens a multi-row HTML header into several CSV rows and names the
+    empty levels ``Unnamed: N_level_M``. Depending on the table, the candidate
+    name sits on the first or on the second row, so take the first real label.
+    """
+    header_rows = frame.iloc[: _header_row_count(frame), columns]
+    labels: list[str] = []
+    for _, column in header_rows.items():
+        values = [_strip_wikipedia_annotations(value) for value in column.tolist()]
+        real = [value for value in values if value and not value.startswith("Unnamed:")]
+        labels.append(real[0] if real else values[-1] if values else "")
+    return labels
+
+
 def _parse_first_round_raw_wikipedia_table(table_path: Path, fallback_year: int) -> pd.DataFrame:
     frame = pd.read_csv(table_path, header=None, dtype=str, keep_default_na=False)
     if frame.shape[1] < 10 or str(frame.iat[0, 0]).strip() != "Sondeur":
         return pd.DataFrame()
-    candidate_headers = [_strip_wikipedia_annotations(value) for value in frame.iloc[1, 3:].tolist()]
+    candidate_headers = _resolve_column_headers(frame, slice(3, None))
     rows: list[dict[str, object]] = []
     scenario_counters: dict[tuple[str, str], int] = {}
     table_match = re.search(r"table-(\d+)\.csv$", table_path.name)
     table_index = table_match.group(1) if table_match else "00"
-    for row_index in range(4, len(frame)):
+    for row_index in range(_header_row_count(frame), len(frame)):
         pollster = frame.iat[row_index, 0]
         date_text = frame.iat[row_index, 1]
         sample_size = frame.iat[row_index, 2]
@@ -601,13 +658,17 @@ def _parse_second_round_raw_wikipedia_table(table_path: Path, fallback_year: int
     frame = pd.read_csv(table_path, header=None, dtype=str, keep_default_na=False)
     if frame.shape[1] != 5 or str(frame.iat[0, 0]).strip() != "Sondeur":
         return pd.DataFrame()
-    candidate_headers = [_strip_wikipedia_annotations(value) for value in frame.iloc[0, 3:5].tolist()]
-    if any(str(header).startswith("Unnamed:") for header in candidate_headers):
+    candidate_headers = _resolve_column_headers(frame, slice(3, 5))
+    if any(not header or header.startswith("Unnamed:") for header in candidate_headers):
         return pd.DataFrame()
+    # Name the duel from canonical candidate names, as the historical Excel source
+    # does, so a duel keeps one series across sources ("Gabriel Attal / Marine Le Pen").
+    candidate_fields = [_extract_candidate_and_party_from_label(header) for header in candidate_headers]
+    candidate_names = [fields[0] for fields in candidate_fields]
     rows: list[dict[str, object]] = []
     table_match = re.search(r"table-(\d+)\.csv$", table_path.name)
     table_index = table_match.group(1) if table_match else "00"
-    for row_index in range(3, len(frame)):
+    for row_index in range(_header_row_count(frame), len(frame)):
         pollster = frame.iat[row_index, 0]
         date_text = frame.iat[row_index, 1]
         sample_size = frame.iat[row_index, 2]
@@ -620,14 +681,13 @@ def _parse_second_round_raw_wikipedia_table(table_path: Path, fallback_year: int
             else "unparseable fieldwork date"
         )
         pollster_label = _normalize_company_name(str(pollster))
-        scenario_name = f"{candidate_headers[0]} / {candidate_headers[1]}"
+        scenario_name = " / ".join(candidate_names)
         poll_id = f"RAW-SR-{pollster_label.upper().replace(' ', '-')}-{table_index}-{row_index:03d}"
-        for offset, candidate_label in enumerate(candidate_headers, start=3):
+        for offset, (candidate_name, candidate_party, political_family) in enumerate(candidate_fields, start=3):
             cell_text = str(frame.iat[row_index, offset] or "").strip()
             estimate = _parse_raw_poll_percent(cell_text)
             is_not_tested = cell_text in {"", "-", "—"}
             is_bounded = cell_text.startswith("<")
-            candidate_name, candidate_party, political_family = _extract_candidate_and_party_from_label(candidate_label)
             rows.append(
                 {
                     "poll_id": poll_id,
@@ -679,6 +739,51 @@ def _parse_second_round_raw_wikipedia_table(table_path: Path, fallback_year: int
     return pd.DataFrame(rows)
 
 
+_RAW_POLL_PREFIXES = ("RAW-FR-", "RAW-SR-")
+_LEGACY_FIRST_ROUND_PREFIXES = ("V2-FR-", "V2-SP-")
+_LEGACY_SOURCE_NAME = "wikipedia_excel_v2"
+
+
+def _poll_identity(frame: pd.DataFrame) -> pd.Series:
+    company = frame["polling_company"].map(canonicalize_polling_company).fillna("").astype(str)
+    end_date = pd.to_datetime(frame["fieldwork_end_date"], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    candidate = frame["candidate_name"].fillna("").astype(str)
+    return company + "|" + end_date + "|" + candidate
+
+
+def drop_rows_superseded_by_raw(base_frame: pd.DataFrame, raw_frame: pd.DataFrame) -> pd.DataFrame:
+    """Remove the stored rows that the latest raw Wikipedia snapshot replaces.
+
+    - rows from an earlier raw snapshot are always replaced;
+    - legacy Excel first-round rows are replaced as a whole when the snapshot has
+      a first round (their scenario layout differs, so a row match is impossible);
+    - a legacy Excel second-round row is replaced only when the snapshot holds the
+      same poll (same institute, fieldwork end date and candidate). Older duels that
+      Wikipedia no longer lists are kept, so history is not lost.
+    """
+    if raw_frame.empty or base_frame.empty or "poll_id" not in base_frame.columns:
+        return base_frame
+    poll_id = base_frame["poll_id"].fillna("").astype(str)
+    round_ = base_frame.get("round", pd.Series("", index=base_frame.index))
+    source = base_frame.get("source_name", pd.Series("", index=base_frame.index))
+    legacy = poll_id.str.startswith(("V2-",)) | source.eq(_LEGACY_SOURCE_NAME)
+    superseded = poll_id.str.startswith(_RAW_POLL_PREFIXES)
+
+    raw_rounds = set(raw_frame["round"].dropna())
+    if "first_round" in raw_rounds:
+        superseded |= round_.eq("first_round") & (
+            poll_id.str.startswith(_LEGACY_FIRST_ROUND_PREFIXES) | source.eq(_LEGACY_SOURCE_NAME)
+        )
+    if "second_round" in raw_rounds:
+        legacy_second = legacy & round_.eq("second_round")
+        if legacy_second.any():
+            raw_second = raw_frame.loc[raw_frame["round"].eq("second_round")]
+            raw_identities = set(_poll_identity(raw_second))
+            identities = _poll_identity(base_frame.loc[legacy_second])
+            superseded.loc[identities.index] = superseded.loc[identities.index] | identities.isin(raw_identities)
+    return base_frame.loc[~superseded].copy()
+
+
 def raw_wikipedia_2027_tables_to_normalized_dataframe(raw_dir: Path) -> pd.DataFrame:
     table_files = _latest_wikipedia_fr_2027_table_files(raw_dir)
     if not table_files:
@@ -701,7 +806,7 @@ def raw_wikipedia_2027_tables_to_normalized_dataframe(raw_dir: Path) -> pd.DataF
     if not frames:
         return pd.DataFrame()
     normalized = pd.concat(frames, ignore_index=True)
-    normalized = _correct_poll_units_by_scenario(normalized)
+    normalized = _correct_poll_units_by_scenario(normalized, allow_decimal_reconstruction=False)
     normalized = _rewrite_first_round_scenario_names(normalized)
     publication_dates = pd.to_datetime(normalized["publication_date"], errors="coerce")
     normalized["_publication_date"] = publication_dates
