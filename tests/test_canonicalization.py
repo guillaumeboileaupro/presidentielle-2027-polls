@@ -79,3 +79,9 @@ def test_final_party_normalization_can_drop_or_rewrite_noisy_codes() -> None:
     assert family_div == "other"
     assert party_psdvg == "PS"
     assert family_psdvg == "centre_gauche"
+
+
+def test_lisnard_and_nouvelle_energie_are_canonical_right() -> None:
+    assert canonicalize_candidate_fields("Lisnard", "NE", None) == ("David Lisnard", "NE", "droite")
+    assert canonicalize_candidate_fields("David Lisnard", None, None) == ("David Lisnard", "NE", "droite")
+    assert canonicalize_candidate_fields("David Lisnard", "Nouvelle Énergie", None)[1] == "NE"

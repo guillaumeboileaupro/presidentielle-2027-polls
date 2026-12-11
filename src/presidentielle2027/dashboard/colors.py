@@ -14,6 +14,7 @@ PARTY_COLORS: dict[str, str] = {
     "MoDem": "#FFB74D",
     "MODEM": "#FFB74D",
     "LR": "#0066CC",
+    "NE": "#4F7CAC",
     "DLF": "#0082C4",
     "UDR": "#3949AB",
     "RN": "#0D378A",
