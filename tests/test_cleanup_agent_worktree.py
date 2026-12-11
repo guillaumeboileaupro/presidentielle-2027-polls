@@ -194,6 +194,87 @@ def test_dry_run_and_list_change_nothing(finished: Path) -> None:
     assert finished.exists()
 
 
+def _advance_main(repo: Path, name: str, content: str) -> None:
+    git(repo, "switch", "-q", "main")
+    commit_file(repo, name, content, f"main: {name}")
+    git(repo, "push", "-q", "origin", "main")
+
+
+def test_keeps_a_change_that_main_only_matches_up_to_whitespace(repo: Path) -> None:
+    """git cherry / patch-id ignore whitespace: 'a b' on the branch is not 'ab' on main."""
+    worktree = add_worktree(repo, "feature")
+    commit_file(worktree, "m.py", 'MESSAGE = "a b"\n', "feat: spaced message")
+    _advance_main(repo, "m.py", 'MESSAGE = "ab"\n')
+
+    result = run(repo, "prune")
+
+    assert result.returncode == 0, result.stderr
+    assert "commits not integrated" in result.stdout
+    assert worktree.exists()
+
+
+def test_keeps_content_added_by_a_merge_commit(repo: Path) -> None:
+    """Every ordinary commit is on main, but the merge commit itself adds a file."""
+    worktree = add_worktree(repo, "feature")
+    commit_file(worktree, "a.txt", "a\n", "feat: a")
+    git(worktree, "switch", "-q", "-c", "side", "origin/main")
+    commit_file(worktree, "b.txt", "b\n", "feat: b")
+    git(worktree, "switch", "-q", "feature")
+    git(worktree, "merge", "-q", "--no-ff", "--no-commit", "side")
+    commit_file(worktree, "unmerged.txt", "only in the merge\n", "merge side with an extra file")
+    git(repo, "switch", "-q", "main")
+    for sha in (git(worktree, "rev-parse", "HEAD^1"), git(worktree, "rev-parse", "side")):
+        git(repo, "cherry-pick", sha)
+    git(repo, "push", "-q", "origin", "main")
+
+    result = run(repo, "prune")
+
+    assert "commits not integrated" in result.stdout
+    assert worktree.exists()
+
+
+def test_keeps_a_file_that_main_changed_again_after_the_squash(repo: Path) -> None:
+    worktree = add_worktree(repo, "feature")
+    commit_file(worktree, "a.txt", "a\n", "feat: a")
+    git(worktree, "push", "-q", "-u", "origin", "feature")
+    merge_into_main(repo, "feature", "squash")
+    _advance_main(repo, "a.txt", "a, then edited on main\n")
+
+    result = run(repo, "prune")
+
+    assert "commits not integrated" in result.stdout
+    assert worktree.exists()
+
+
+def test_keeps_a_detached_head_integrated_by_content_only(repo: Path) -> None:
+    """No branch holds a detached commit: removing its worktree would orphan it."""
+    worktree = add_worktree(repo, "feature")
+    commit_file(worktree, "a.txt", "a\n", "feat: a")
+    sha = git(worktree, "rev-parse", "HEAD")
+    git(worktree, "switch", "-q", "--detach")
+    git(repo, "branch", "-q", "-D", "feature")
+    merge_into_main(repo, sha, "squash")
+
+    result = run(repo, "prune")
+
+    assert "detached HEAD not in refs/remotes/origin/main history" in result.stdout
+    assert worktree.exists()
+    assert git(worktree, "rev-parse", "HEAD") == sha
+
+
+def test_removes_a_detached_head_already_in_main_history(repo: Path) -> None:
+    worktree = add_worktree(repo, "feature")
+    commit_file(worktree, "a.txt", "a\n", "feat: a")
+    git(worktree, "switch", "-q", "--detach")
+    git(worktree, "push", "-q", "origin", "HEAD:main")
+
+    result = run(repo, "prune")
+
+    assert result.returncode == 0, result.stderr
+    assert "REMOVED" in result.stdout and "[detached]: merged into" in result.stdout
+    assert not worktree.exists()
+
+
 # --- single removal, legacy form ---------------------------------------------------------
 
 

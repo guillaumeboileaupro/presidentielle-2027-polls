@@ -30,9 +30,11 @@ reason is printed. Removal never uses --force:
 - it is not the main checkout and is not locked (``git worktree lock``);
 - no running process has its current directory inside it;
 - it has no change, no untracked file, and no ignored file other than caches;
-- its work is in the base branch (default ``origin/main``): regular merge,
-  rebase merge (every commit has an equivalent patch) or squash merge (one base
-  commit carries the same overall patch).
+- its work is in the base branch (default ``origin/main``): regular merge, or
+  rebase / squash merge where every path the branch changed has exactly the same
+  content in the base (whitespace and merge commits included);
+- a detached HEAD is removed only if its commit is in the base history, since no
+  branch would keep its commits.
 
 Running it again is harmless: what is already removed is simply not listed.
 """
@@ -223,15 +225,22 @@ def pre_tool_use_decision(payload: dict[str, object]) -> dict[str, object]:
     return {}
 
 
-def patch_id(repo: Path, diff: str) -> str | None:
-    if not diff.strip():
-        return None
-    output = git(repo, "patch-id", "--stable", stdin=diff).split()
-    return output[0] if output else None
+def changed_paths(repo: Path, left: str, right: str) -> set[str]:
+    """Paths whose content or mode differs between two commits (renames split in two)."""
+    output = git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", left, right)
+    return {path for path in output.split("\0") if path}
 
 
 def integration(repo: Path, head: str, base: str) -> str | None:
-    """Say how ``head`` reached ``base``, or None if some of its work is missing."""
+    """Say how ``head`` reached ``base``, or None if some of its work may be missing.
+
+    Outside a plain merge, the work counts as integrated only if every path the
+    branch changed since the fork point has exactly the same content (whitespace
+    and mode included) in ``base``. This covers rebase and squash merges and the
+    content a merge commit adds by itself; ``git cherry`` and ``patch-id`` ignore
+    whitespace and merge commits, so they only name the method, never decide.
+    A path that ``base`` changed again afterwards keeps the worktree: when in doubt, keep.
+    """
     if not git_ok(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
         raise CleanupError(f"base ref {base} does not exist")
     if git_ok(repo, "merge-base", "--is-ancestor", head, base):
@@ -239,17 +248,11 @@ def integration(repo: Path, head: str, base: str) -> str | None:
     fork_point = git(repo, "merge-base", head, base, check=False).strip()
     if not fork_point:
         return None
-    cherry = git(repo, "cherry", base, head).split()
-    if cherry and all(mark == "-" for mark in cherry[0::2]):
-        return "rebase-merged"
-    branch_patch = patch_id(repo, git(repo, "diff", "--no-color", "--no-ext-diff", fork_point, head))
-    if branch_patch is None:
+    branch_paths = changed_paths(repo, fork_point, head)
+    if not branch_paths or branch_paths & changed_paths(repo, head, base):
         return None
-    base_patches = git(
-        repo, "log", "--no-merges", "--no-color", "--no-ext-diff", "-p", f"{fork_point}..{base}"
-    )
-    ids = git(repo, "patch-id", "--stable", stdin=base_patches).split()[0::2]
-    return "squash-merged" if branch_patch in ids else None
+    cherry = git(repo, "cherry", base, head).split()
+    return "rebase-merged" if cherry and all(mark == "-" for mark in cherry[0::2]) else "squash-merged"
 
 
 def assess(repo: Path, worktree: Worktree, base: str) -> Verdict:
@@ -275,6 +278,9 @@ def assess(repo: Path, worktree: Worktree, base: str) -> Verdict:
     how = integration(repo, worktree.head, base)
     if how is None:
         return keep(f"commits not integrated into {base}")
+    if worktree.branch is None and how != "merged":
+        # No branch holds these commits: removing the worktree would leave them unreachable.
+        return keep(f"detached HEAD not in {base} history ({how} by content only)")
     return Verdict(worktree, "remove", f"{how} into {base}")
 
 
