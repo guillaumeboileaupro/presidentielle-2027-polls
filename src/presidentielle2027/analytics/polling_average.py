@@ -14,6 +14,10 @@ from presidentielle2027.extraction.canonicalization import is_generic_bloc_label
 JOINED_RESULTS_SQL = """
 SELECT
     polls.poll_id,
+    sources.source_name,
+    sources.source_url,
+    polls.fieldwork_start_date,
+    polls.fieldwork_end_date,
     polls.publication_date,
     polls.sample_size,
     polls.collection_method,
@@ -29,6 +33,7 @@ SELECT
 FROM poll_results
 JOIN poll_scenarios ON poll_results.scenario_id = poll_scenarios.id
 JOIN polls ON poll_scenarios.poll_id = polls.id
+JOIN sources ON polls.source_id = sources.id
 JOIN candidates ON poll_results.candidate_id = candidates.id
 LEFT JOIN polling_companies ON polls.polling_company_id = polling_companies.id
 """

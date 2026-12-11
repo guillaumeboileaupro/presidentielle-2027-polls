@@ -170,6 +170,25 @@ def test_first_round_candidates_are_read_from_the_named_header_row(tmp_path: Pat
     ]
 
 
+def test_lisnard_column_reaches_the_frame_as_a_right_wing_candidate(tmp_path: Path) -> None:
+    """Wikipedia's 'Lisnard (NE)' column must not stay as a bare surname without family."""
+    candidates = [*FIRST_ROUND_CANDIDATES[:9], "Lisnard (NE)", *FIRST_ROUND_CANDIDATES[9:]]
+    width = len(candidates)
+    poll = ["Ifop pour LCI et Sud Radio", "7-9 décembre", "1 884", "0", "18", "2", "1,5", "10", "3", "7", "1,5", "2", "17", "31", "3", "—"]
+    rows = [[*META, *candidates], [*META, *_unnamed(1, width)], [""] * (len(META) + width), poll]
+    table = _write(tmp_path / f"{SNAPSHOT}-table-01.csv", rows)
+
+    parsed = _parse_first_round_raw_wikipedia_table(table, fallback_year=2026)
+
+    names = parsed["candidate_name"].astype(str)
+    assert "Lisnard" not in set(names)
+    lisnard = parsed.loc[names == "David Lisnard"].iloc[0]
+    assert (lisnard["candidate_party"], lisnard["political_family"]) == ("NE", "droite")
+    assert lisnard["estimate_percent"] == pytest.approx(17.0)
+    retailleau = parsed.loc[names == "Bruno Retailleau"].iloc[0]
+    assert retailleau["estimate_percent"] == pytest.approx(2.0)
+
+
 def test_second_round_duels_are_parsed_with_canonical_names(tmp_path: Path) -> None:
     table = _second_round_table(
         tmp_path,
@@ -232,6 +251,20 @@ def test_raw_snapshot_replaces_matching_legacy_duels_but_keeps_older_ones() -> N
     kept = drop_rows_superseded_by_raw(base, raw)
 
     assert kept["poll_id"].tolist() == ["V2-SR-IFOP-099"]
+
+
+def test_base_frame_without_fieldwork_dates_keeps_legacy_duels() -> None:
+    """The database frame once lacked fieldwork dates; that must not crash the merge."""
+    base = pd.DataFrame(
+        [_row("V2-SR-IFOP-001", "second_round", "Ifop", "2026-05-21", "Marine Le Pen", 64, "wikipedia_excel_v2")]
+    ).drop(columns=["fieldwork_end_date"])
+    raw = pd.DataFrame(
+        [_row("RAW-SR-IFOP-13-004", "second_round", "Ifop", "2026-05-21", "Marine Le Pen", 64, "wikipedia_fr_raw_tables")]
+    )
+
+    kept = drop_rows_superseded_by_raw(base, raw)
+
+    assert kept["poll_id"].tolist() == ["V2-SR-IFOP-001"]
 
 
 # --- publication -------------------------------------------------------------------------

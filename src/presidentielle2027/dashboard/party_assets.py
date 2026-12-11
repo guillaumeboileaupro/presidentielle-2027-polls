@@ -60,6 +60,7 @@ PARTY_DISPLAY_LABELS: dict[str, str] = {
     "HOR": "Horizons",
     "LFH": "La France humaniste",
     "LR": "Les Républicains",
+    "NE": "Nouvelle Énergie",
     "DLF": "Debout la France",
     "RES": "Résistons",
     "LO": "Lutte ouvrière",

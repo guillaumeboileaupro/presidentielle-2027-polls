@@ -624,6 +624,7 @@ def _render_corrected_second_round_section(frame: pd.DataFrame) -> None:
                 recent_days=30,
                 degree=polynomial_order,
                 method="polynomial",
+                anchor_value=None if smoothed is None or smoothed.empty else float(smoothed["score_smooth"].iloc[-1]),
             )
             if extension is not None:
                 figure.add_trace(

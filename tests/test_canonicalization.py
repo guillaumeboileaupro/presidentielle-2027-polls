@@ -79,3 +79,23 @@ def test_final_party_normalization_can_drop_or_rewrite_noisy_codes() -> None:
     assert family_div == "other"
     assert party_psdvg == "PS"
     assert family_psdvg == "centre_gauche"
+
+
+def test_lisnard_and_nouvelle_energie_are_canonical_right() -> None:
+    assert canonicalize_candidate_fields("Lisnard", "NE", None) == ("David Lisnard", "NE", "droite")
+    assert canonicalize_candidate_fields("David Lisnard", None, None) == ("David Lisnard", "NE", "droite")
+    assert canonicalize_candidate_fields("David Lisnard", "Nouvelle Énergie", None)[1] == "NE"
+
+
+def test_nouvelle_energie_color_is_readable_under_white_text() -> None:
+    """The Wikipedia table writes the top-two scores in white on the party color (WCAG AA >= 4.5)."""
+    from presidentielle2027.dashboard.colors import get_political_color
+
+    def luminance(color: str) -> float:
+        channels = [int(color[index : index + 2], 16) / 255 for index in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    color = get_political_color("NE", "droite")
+    assert color not in {get_political_color("LR"), get_political_color(None, "droite")}
+    assert 1.05 / (luminance(color) + 0.05) >= 4.5

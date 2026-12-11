@@ -745,9 +745,13 @@ _LEGACY_SOURCE_NAME = "wikipedia_excel_v2"
 
 
 def _poll_identity(frame: pd.DataFrame) -> pd.Series:
-    company = frame["polling_company"].map(canonicalize_polling_company).fillna("").astype(str)
-    end_date = pd.to_datetime(frame["fieldwork_end_date"], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
-    candidate = frame["candidate_name"].fillna("").astype(str)
+    """Institute|end date|candidate key; a missing column yields an empty part, never a match."""
+    empty = pd.Series(None, index=frame.index, dtype=object)
+    company = frame.get("polling_company", empty).map(canonicalize_polling_company).fillna("").astype(str)
+    end_date = (
+        pd.to_datetime(frame.get("fieldwork_end_date", empty), errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    )
+    candidate = frame.get("candidate_name", empty).fillna("").astype(str)
     return company + "|" + end_date + "|" + candidate
 
 
