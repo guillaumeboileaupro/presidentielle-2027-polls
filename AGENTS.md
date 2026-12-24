@@ -3,8 +3,8 @@
 Read [AGENT.md](AGENT.md) for the repository's shared rules before changing code, data, analysis, or dashboard output.
 
 Before working, run `./scripts/check_git_workspace.py` from the checkout root.
-Stop on unexpected divergence. Use one branch and pull request per agent, keep
-clones and worktrees outside the checkout, and avoid force-pushes and direct
+Stop on unexpected divergence. Never create a git worktree: use one branch and
+pull request per task in the main checkout, and avoid force-pushes and direct
 commits on `main`. See the Git workspace rules in [AGENT.md](AGENT.md).
 
 For polling ingestion or normalization, use [.claude/skills/audit-poll-ingestion/SKILL.md](.claude/skills/audit-poll-ingestion/SKILL.md). For statistical adjustments and charts, use [.claude/skills/validate-poll-adjustments/SKILL.md](.claude/skills/validate-poll-adjustments/SKILL.md). For party, family, bloc, color, or label mappings, use [.claude/skills/canonical-party-vocabulary/SKILL.md](.claude/skills/canonical-party-vocabulary/SKILL.md).

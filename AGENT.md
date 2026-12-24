@@ -7,13 +7,21 @@ Operational guidance for automated contributors, coding agents and future mainta
 - From the checkout root, run `./scripts/check_git_workspace.py` before agent work.
   Stop on unexpected divergence and inspect the refs after fetching `origin`.
   The script checks local refs and never fetches on its own.
-- Use one branch and one pull request per agent. Create linked checkouts with
-  `git worktree` outside the canonical checkout. Keep clones and backups outside it.
+- No git worktree in this repository. Work on one branch per task in the main
+  checkout (`git switch -c <type>/<topic>`), with one pull request per branch.
+  Keep clones and backups outside the checkout.
+- Hooks enforce it: `scripts/cleanup_agent_worktree.py hook` denies `git worktree add`
+  for Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`, created
+  locally by `./scripts/cleanup_agent_worktree.py install-hooks` and approved in Codex).
+  At the end of each task and after each `git pull` (git `post-merge` hook), it removes
+  any linked worktree that is clean, merged into `origin/main` (merge, squash or rebase)
+  and not in use, and reports the others with the reason they were kept.
+- `./scripts/cleanup_agent_worktree.py list` shows what would happen. It never uses
+  `--force` and never removes the main checkout, a locked or in-use worktree, local
+  changes, or commits missing from `origin/main`.
 - Never commit directly on `main` or force-push. Preserve local changes and
-  investigate unexpected Git state before proceeding.
-- After the agent's branch is pushed, remove its worktree with
-  `./scripts/cleanup_agent_worktree.py <root> <worktree> refs/remotes/origin/<branch>`.
-  It refuses any worktree that still holds changes, untracked or ignored files, or unpushed commits.
+  investigate unexpected Git state before proceeding. The dashboard's automatic
+  refresh rewrites tracked data files in the main checkout: stage explicit paths only.
 
 ## Mission
 
