@@ -1,5 +1,15 @@
 # Audit du code — 28/08/2026
 
+## Charge restante - 24 décembre 2026
+
+Estimation de reprise : **2 à 4 h de travail actif**, à confirmer après lecture des preuves existantes. Estimation provisoire de travail actif cumulé des agents, au 24 décembre 2026 ; non mesurée, hors attente CI, accès matériel, calculs longs et validations externes. Le découpage regroupe les tâches existantes, sans ouvrir de nouvelles fonctionnalités ni modifier les preuves ou statuts.
+
+- Vérifier les résultats de l'audit d'ingestion et la traçabilité ([issue #9](https://github.com/guillaumeboileaupro/presidentielle-2027-polls/issues/9)).
+- Vérifier la validation statistique et le backtesting ([issue #10](https://github.com/guillaumeboileaupro/presidentielle-2027-polls/issues/10)), en distinguant sondages, ajustements et prévisions.
+- Examiner la [PR #15](https://github.com/guillaumeboileaupro/presidentielle-2027-polls/pull/15) et les contrôles réellement disponibles, sans fusion automatique ni nouvelle modification des règles Git dans ce lot.
+
+Ne reprendre que les écarts encore démontrés ; l'audit historique ci-dessous reste conservé. Aucune case n'est cochée et aucun résultat statistique nouveau n'est annoncé par cette mise à jour.
+
 Audit technique du dépôt `presidentielle-2027-polls` : architecture, robustesse,
 typage, tests, sécurité, hygiène du dépôt. Portée volontairement disjointe de
 [TODO_CODEX_PRESIDENTIELLE2027.md](TODO_CODEX_PRESIDENTIELLE2027.md), qui couvre déjà en détail
